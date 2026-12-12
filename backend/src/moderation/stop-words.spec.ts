@@ -10,6 +10,8 @@ describe('stop words', () => {
     expect(stopWordLabels('proxy для игр')).toContain('VPN');
     expect(stopWordLabels('обход блокировок телеграма')).toContain('VPN');
     expect(stopWordLabels('Реклама приложения для заметок')).toEqual([]);
+    expect(stopWordLabels('созвон в пн в 15:00')).toEqual([]);
+    expect(stopWordLabels('в п н сервис')).toContain('VPN');
   });
 
   it('flags mat with separators and look-alikes, not ordinary words', () => {

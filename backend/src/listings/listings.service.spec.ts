@@ -100,6 +100,49 @@ describe('ListingsService create guards', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  it('holds a paused listing edited with a stop-word and blocks a duplicate rename', async () => {
+    const { service, listingsRepository } = setup();
+    const listing: any = {
+      id: 'l1',
+      title: 'Старое название',
+      description: 'текст',
+      status: 'paused',
+      advertiserId: 'adv1',
+      additionalInfo: {},
+    };
+    listingsRepository.findOne = jest.fn(async () => listing);
+
+    const held = await service.update('l1', { title: 'Купить VPN' } as any, user as any);
+    expect(listing.status).toBe(ListingStatus.PENDING_MODERATION);
+    expect(held.onModeration).toBe(true);
+
+    listing.title = 'Старое название';
+    listing.status = 'paused';
+    listing.additionalInfo = {};
+    listingsRepository.createQueryBuilder.mockReturnValue(
+      chain([{ id: 'other', title: 'Реклама бота', createdAt: new Date() }]),
+    );
+    await expect(
+      service.update('l1', { title: 'Реклама бота!' } as any, user as any),
+    ).rejects.toThrow(/Похожее объявление/);
+  });
+
+  it('does not publish a paused stop-word listing when status is set to active', async () => {
+    const { service, listingsRepository } = setup();
+    const listing: any = {
+      id: 'l1',
+      title: 'Купить VPN',
+      description: 'доступ',
+      status: 'paused',
+      advertiserId: 'adv1',
+      additionalInfo: {},
+    };
+    listingsRepository.findOne = jest.fn(async () => listing);
+    const result = await service.updateStatus('l1', ListingStatus.ACTIVE, user as any);
+    expect(listing.status).toBe(ListingStatus.PENDING_MODERATION);
+    expect(result.onModeration).toBe(true);
+  });
+
   it('refuses a banned author before save and notify', async () => {
     const { service, listingsRepository, notify, usersRepository } = setup();
     usersRepository.findOne.mockResolvedValue({ ...user, isBanned: true });

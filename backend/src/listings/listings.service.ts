@@ -113,30 +113,40 @@ export class ListingsService implements OnModuleInit {
     };
   }
 
-  /** Отсекает повтор того же заголовка и слишком частые публикации одного автора. */
-  private async assertListingAllowed(userId: string, title: string) {
+  /**
+   * Отсекает повтор того же заголовка и слишком частые публикации одного автора.
+   * duplicatesOnly — для переименования: суточный лимит не применяется, своё объявление не считается дублем.
+   */
+  private async assertListingAllowed(
+    userId: string,
+    title: string,
+    options?: { excludeListingId?: string; duplicatesOnly?: boolean },
+  ) {
     const { dailyLimit, duplicateWindowHours } = this.listingPolicy();
-    if (dailyLimit <= 0 && duplicateWindowHours <= 0) return;
+    const cap = options?.duplicatesOnly ? 0 : dailyLimit;
+    if (cap <= 0 && duplicateWindowHours <= 0) return;
 
     const windowHours = Math.max(
       duplicateWindowHours > 0 ? duplicateWindowHours : 0,
-      dailyLimit > 0 ? 24 : 0,
+      cap > 0 ? 24 : 0,
     );
     if (windowHours <= 0) return;
 
     const since = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-    const recent = await this.listingsRepository
-      .createQueryBuilder('listing')
-      .innerJoin('listing.advertiser', 'advertiser')
-      .where('advertiser.userId = :userId', { userId })
-      .andWhere('listing.createdAt >= :since', { since })
-      .orderBy('listing.createdAt', 'DESC')
-      .getMany();
+    const recent = (
+      await this.listingsRepository
+        .createQueryBuilder('listing')
+        .innerJoin('listing.advertiser', 'advertiser')
+        .where('advertiser.userId = :userId', { userId })
+        .andWhere('listing.createdAt >= :since', { since })
+        .orderBy('listing.createdAt', 'DESC')
+        .getMany()
+    ).filter((row) => !options?.excludeListingId || row.id !== options.excludeListingId);
 
     const violation = listingSpamViolation({
       title,
       recent,
-      dailyLimit,
+      dailyLimit: cap,
       duplicateWindowHours,
     });
     if (violation) {
@@ -560,6 +570,8 @@ export class ListingsService implements OnModuleInit {
     }
 
     const wasHeld = this.isModerationBlocked(listing);
+    const previousStatus = String(listing.status);
+    const previousTitle = listing.title;
     const textChanged =
       updateListingDto.title !== undefined || updateListingDto.description !== undefined;
     const patch = { ...updateListingDto } as UpdateListingDto;
@@ -571,25 +583,18 @@ export class ListingsService implements OnModuleInit {
         : ListingStatus.PENDING_MODERATION;
     }
 
-    const hits = textChanged ? this.moderationHits(listing.title, listing.description) : [];
-    if (hits.length && String(listing.status) === ListingStatus.ACTIVE) {
-      listing.status = ListingStatus.PENDING_MODERATION;
-      listing.additionalInfo = {
-        ...(listing.additionalInfo || {}),
-        moderationStatus: 'pending',
-        moderationHits: hits,
-        moderationAt: new Date().toISOString(),
-      };
-      await this.listingsRepository.save(listing);
-      const author = await this.usersRepository.findOne({ where: { id: user.id } });
-      void this.notifyAdminsAboutModeration(listing, author || user, 'listing');
-      if (author) {
-        void this.notifyAuthor(
-          author,
-          `⏳ Объявление «${escapeTelegramHtml(listing.title)}» снято с публикации и отправлено на модерацию.`,
-        );
-      }
-      return this.formatListing(listing);
+    if (updateListingDto.title !== undefined && updateListingDto.title.trim() !== previousTitle.trim()) {
+      await this.assertListingAllowed(user.id, listing.title, {
+        excludeListingId: listing.id,
+        duplicatesOnly: true,
+      });
+    }
+
+    const activating =
+      previousStatus !== ListingStatus.ACTIVE && String(listing.status) === ListingStatus.ACTIVE;
+    const hits = textChanged || activating ? this.moderationHits(listing.title, listing.description) : [];
+    if (hits.length) {
+      return this.queueForModeration(listing, user, hits);
     }
 
     if (this.isPendingModeration(listing)) {
@@ -738,6 +743,13 @@ export class ListingsService implements OnModuleInit {
       throw new ForbiddenException('Опубликовать это объявление может только модератор');
     }
 
+    if (String(status) === ListingStatus.ACTIVE) {
+      const hits = this.moderationHits(listing.title, listing.description);
+      if (hits.length) {
+        return this.queueForModeration(listing, user, hits);
+      }
+    }
+
     listing.status = status;
     await this.listingsRepository.save(listing);
 
@@ -826,6 +838,29 @@ export class ListingsService implements OnModuleInit {
         author,
         `❌ Объявление «${escapeTelegramHtml(listing.title)}» отклонено.\nПричина: ${escapeTelegramHtml(moderationReason)}`,
       );
+    }
+    return this.formatListing(listing);
+  }
+
+  private async queueForModeration(listing: Listing, user: User, hits: string[]) {
+    const alreadyPending = this.isPendingModeration(listing);
+    listing.status = ListingStatus.PENDING_MODERATION;
+    listing.additionalInfo = {
+      ...(listing.additionalInfo || {}),
+      moderationStatus: 'pending',
+      moderationHits: hits,
+      moderationAt: new Date().toISOString(),
+    };
+    await this.listingsRepository.save(listing);
+    if (!alreadyPending) {
+      const author = await this.usersRepository.findOne({ where: { id: user.id } });
+      void this.notifyAdminsAboutModeration(listing, author || user, 'listing');
+      if (author) {
+        void this.notifyAuthor(
+          author,
+          `⏳ Объявление «${escapeTelegramHtml(listing.title)}» отправлено на модерацию и пока не видно блогерам.`,
+        );
+      }
     }
     return this.formatListing(listing);
   }

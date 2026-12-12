@@ -57,15 +57,22 @@ function rooted(root: string): RegExp {
   return new RegExp(`(?:^|[^a-zа-яё0-9])${parts.join(SEPARATOR)}`, 'i');
 }
 
-const VPN_SEQUENCE = /(?:^|[^a-zа-яё0-9])[vв][\s.*_\-·•|/\\+]*[pп][\s.*_\-·•|/\\+]*[nн]/i;
+/** Слитно или через точку/дефис: vpn, впн, v.p.n. Пробел здесь не разделитель — иначе «в пн» ложно срабатывает. */
+const VPN_GLUED = /(?:^|[^a-zа-яё0-9])[vв][.*_\-·•|/\\+]*[pп][.*_\-·•|/\\+]*[nн]/i;
+/** Каждая буква отдельным словом: «v p n», «в п н». */
+const VPN_SPACED = /(?:^|[^a-zа-яё0-9])[vв]\s+[pп]\s+[nн](?:[^a-zа-яё0-9]|$)/i;
+
+function matchesVpn(text: string): boolean {
+  return VPN_GLUED.test(text) || VPN_SPACED.test(text);
+}
 
 const RULES: Array<{ id: StopWordHit['id']; label: string; test: (folded: string, raw: string) => boolean }> = [
   {
     id: 'vpn',
     label: 'VPN',
     test: (folded, raw) =>
-      VPN_SEQUENCE.test(raw) ||
-      VPN_SEQUENCE.test(folded) ||
+      matchesVpn(raw) ||
+      matchesVpn(folded) ||
       rooted('прокси').test(folded) ||
       rooted('proxy').test(raw) ||
       /обход[\s.\-]*блокиров/i.test(folded) ||
