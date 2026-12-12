@@ -138,6 +138,7 @@ export enum ListingStatus {
   CLOSED = 'closed',
   PAUSED = 'paused',
   COMPLETED = 'completed',
+  PENDING_MODERATION = 'pending_moderation',
 }
 
 export enum PostFormat {

@@ -55,6 +55,16 @@ export class Offer {
   @Column({ nullable: true })
   rejectionReason?: string;
 
+  /** approved | pending | rejected. Старые строки считаются approved. */
+  @Column({ type: 'varchar', length: 32, default: 'approved' })
+  moderationStatus: string;
+
+  @Column({ type: 'text', nullable: true })
+  moderationReason?: string;
+
+  @Column({ type: 'text', nullable: true })
+  moderationHits?: string;
+
   @Column({ nullable: true })
   acceptedAt?: Date;
 

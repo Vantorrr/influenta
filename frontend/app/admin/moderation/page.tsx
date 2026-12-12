@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import Link from 'next/link'
+import { ModerationQueue } from '@/components/admin/moderation-queue'
 
 export default function AdminModerationPage() {
   const [requests, setRequests] = useState<any[]>([])
@@ -67,24 +68,19 @@ export default function AdminModerationPage() {
     </div>
   )
 
-  if (error) return (
-    <div className="min-h-screen bg-telegram-bg flex items-center justify-center">
-      <div className="text-center">
-        <div className="text-red-500 mb-2">Ошибка</div>
-        <p className="text-telegram-textSecondary">{error}</p>
-      </div>
-    </div>
-  )
-
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold mb-2">Модерация</h1>
-        <p className="text-telegram-textSecondary">Заявок: {requests.length}</p>
+        <p className="text-telegram-textSecondary">Заявок на верификацию: {requests.length}</p>
       </div>
 
-      {requests.length === 0 ? (
-        <Card><CardContent className="p-8 text-center text-telegram-textSecondary">Нет заявок</CardContent></Card>
+      <ModerationQueue />
+
+      {error ? (
+        <Card><CardContent className="p-6 text-red-400">{error}</CardContent></Card>
+      ) : requests.length === 0 ? (
+        <Card><CardContent className="p-8 text-center text-telegram-textSecondary">Нет заявок на верификацию</CardContent></Card>
       ) : (
         requests.map((r, i) => {
           const docs: string[] = Array.isArray(r?.verificationData?.documents) ? r.verificationData.documents : []

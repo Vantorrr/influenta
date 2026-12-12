@@ -1,5 +1,12 @@
 import { registerAs } from '@nestjs/config';
 
+function intEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export default registerAs('app', () => ({
   port: parseInt(process.env.PORT || '3001', 10) || 3001,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -34,6 +41,22 @@ export default registerAs('app', () => ({
     name: 'Influencer Platform',
     commission: 10, // 10% commission
     minWithdrawal: 1000, // минимальная сумма вывода
+  },
+
+  // Антиспам объявлений. 0 отключает соответствующую проверку.
+  listings: {
+    dailyLimit: intEnv('LISTINGS_DAILY_LIMIT', 5),
+    duplicateWindowHours: intEnv('LISTINGS_DUPLICATE_WINDOW_HOURS', 24),
+  },
+
+  // Премодерация по стоп-словам. MODERATION_ENABLED=false выключает.
+  // MODERATION_STOP_WORDS — дополнительные слова через запятую.
+  moderation: {
+    enabled: process.env.MODERATION_ENABLED !== 'false',
+    extraStopWords: (process.env.MODERATION_STOP_WORDS || '')
+      .split(',')
+      .map((word) => word.trim())
+      .filter((word) => word.length >= 3),
   },
 
   // Публичный URL бэкенда (для NotificationURL платёжного шлюза)

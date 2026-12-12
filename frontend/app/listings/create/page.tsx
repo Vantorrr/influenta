@@ -136,8 +136,12 @@ export default function CreateListingPage() {
         req.requirements = cleanReq
       }
 
-      await listingsApi.create(req)
-      router.push('/listings')
+      const created: any = await listingsApi.create(req)
+      if (created?.onModeration || created?.status === 'pending_moderation') {
+        router.push('/listings?tab=my&moderation=1')
+      } else {
+        router.push('/listings')
+      }
     } catch (err: any) {
       const apiMsg = err?.response?.data?.message || err?.message
       setError(Array.isArray(apiMsg) ? apiMsg.join(', ') : (apiMsg || 'Ошибка при создании объявления. Попробуйте еще раз.'))

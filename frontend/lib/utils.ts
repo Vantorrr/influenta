@@ -135,6 +135,7 @@ export function getStatusLabel(status: string): string {
     closed: 'Закрыто',
     paused: 'На паузе',
     completed: 'Завершено',
+    pending_moderation: 'На модерации',
     // Response statuses
     pending: 'На рассмотрении',
     accepted: 'Принято',
@@ -151,6 +152,7 @@ export function getStatusColor(status: string): string {
     closed: 'text-red-500',
     paused: 'text-yellow-500',
     completed: 'text-blue-500',
+    pending_moderation: 'text-yellow-500',
     // Response statuses
     pending: 'text-yellow-500',
     accepted: 'text-green-500',

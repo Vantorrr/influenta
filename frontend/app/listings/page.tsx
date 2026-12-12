@@ -32,6 +32,13 @@ export default function ListingsPage() {
   const [activeTab, setActiveTab] = useState<'all' | 'my'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCategories, setSelectedCategories] = useState<string[]>([])
+  const [moderationNotice, setModerationNotice] = useState(false)
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('tab') === 'my') setActiveTab('my')
+    if (params.get('moderation') === '1') setModerationNotice(true)
+  }, [])
 
   useEffect(() => {
     loadListings()
@@ -95,6 +102,12 @@ export default function ListingsPage() {
             </Link>
           )}
         </div>
+
+        {moderationNotice && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            Объявление отправлено на модерацию. Блогеры увидят его после проверки.
+          </div>
+        )}
 
         {/* Tabs & Search */}
         <div className="space-y-4">
@@ -175,6 +188,16 @@ export default function ListingsPage() {
                     : 'bg-[#1C1E20] border-white/5 hover:border-white/10'
                 }`}>
                   <div className="flex flex-wrap gap-2 mb-3">
+                    {(listing.status === 'pending_moderation' || (listing as any).onModeration) && (
+                      <div className="inline-flex items-center px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-200 text-xs font-semibold">
+                        На модерации
+                      </div>
+                    )}
+                    {(listing as any).moderationStatus === 'rejected' && (
+                      <div className="inline-flex items-center px-2.5 py-1 rounded-full bg-red-500/15 border border-red-500/30 text-red-300 text-xs font-semibold">
+                        Отклонено{(listing as any).moderationReason ? `: ${(listing as any).moderationReason}` : ''}
+                      </div>
+                    )}
                     {listing.isPinned && (
                       <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 text-xs font-semibold">
                         <Pin className="w-3.5 h-3.5" />

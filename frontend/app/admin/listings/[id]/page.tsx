@@ -5,7 +5,8 @@ import { useParams, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { formatDateTime, formatPrice, getPostFormatLabel } from '@/lib/utils'
+import { formatDateTime, formatPrice, getPostFormatLabel, getStatusLabel } from '@/lib/utils'
+import { ListingAuthorActions, ListingAuthorInfo, ListingModerationActions, resolveListingAuthor } from '@/components/admin/listing-author'
 
 type AdminListingDetail = {
   id: string
@@ -78,7 +79,7 @@ export default function AdminListingDetailPage() {
       <div className="flex flex-wrap items-center gap-3">
         <button onClick={() => router.back()} className="text-telegram-primary hover:underline">← Назад</button>
         <h1 className="text-2xl font-bold">{data.title}</h1>
-        <Badge variant="default">{data.status}</Badge>
+        <Badge variant={data.status === 'pending_moderation' ? 'warning' : 'default'}>{getStatusLabel(data.status || '')}</Badge>
       </div>
 
       <Card>
@@ -94,14 +95,26 @@ export default function AdminListingDetailPage() {
           </div>
 
           {adv && (
-            <div className="mt-4">
-              <div className="font-medium mb-1">Рекламодатель</div>
-              <div className="text-sm">
-                <div>{adv.companyName || adv.user?.username || adv.userId}</div>
-                {!!adv.user?.telegramId && (
-                  <div className="text-telegram-textSecondary">Telegram ID: {adv.user.telegramId}</div>
-                )}
+            <div className="mt-4 space-y-3">
+              <div className="font-medium">Рекламодатель</div>
+              <ListingAuthorInfo author={resolveListingAuthor(data as any)} />
+              <div className="flex flex-wrap gap-3">
+                <ListingModerationActions
+                  listingId={data.id}
+                  pending={data.status === 'pending_moderation' || (data as any).moderationStatus === 'pending'}
+                  onDone={() => window.location.reload()}
+                />
+                <ListingAuthorActions
+                  author={resolveListingAuthor(data as any)}
+                  onDone={() => window.location.reload()}
+                />
               </div>
+              {!!(data as any).moderationHits?.length && (
+                <div className="text-sm text-amber-300">Стоп-слова: {(data as any).moderationHits.join(', ')}</div>
+              )}
+              {(data as any).moderationStatus === 'rejected' && (data as any).moderationReason && (
+                <div className="text-sm text-red-400">Причина отклонения: {(data as any).moderationReason}</div>
+              )}
             </div>
           )}
 

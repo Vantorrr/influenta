@@ -146,7 +146,13 @@ export default function OffersPage() {
                         </Button>
                       )}
                     </div>
-                    {getStatusBadge(offer.status)}
+                    {offer.moderationStatus === 'pending' ? (
+                      <Badge variant="warning"><Clock className="w-3 h-3 mr-1" />На модерации</Badge>
+                    ) : offer.moderationStatus === 'rejected' ? (
+                      <Badge variant="danger"><XCircle className="w-3 h-3 mr-1" />Отклонено модератором</Badge>
+                    ) : (
+                      getStatusBadge(offer.status)
+                    )}
                   </div>
 
                   <div className="space-y-2 mb-4">
@@ -172,7 +178,18 @@ export default function OffersPage() {
                     <p className="text-sm">{offer.message}</p>
                   </div>
 
-                  {offer.status === 'pending' && user?.role === 'blogger' && (
+                  {offer.moderationStatus === 'pending' && user?.role === 'advertiser' && (
+                    <p className="text-sm text-amber-300 mb-3">
+                      Предложение на модерации. Блогер его пока не видит.
+                    </p>
+                  )}
+                  {offer.moderationStatus === 'rejected' && offer.moderationReason && (
+                    <div className="bg-red-500/10 p-3 rounded-lg mb-3">
+                      <p className="text-sm text-red-400">Причина: {offer.moderationReason}</p>
+                    </div>
+                  )}
+
+                  {offer.status === 'pending' && offer.moderationStatus !== 'pending' && user?.role === 'blogger' && (
                     <div className="flex gap-2">
                       <Button
                         variant="primary"

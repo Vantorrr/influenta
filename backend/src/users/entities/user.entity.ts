@@ -116,6 +116,26 @@ export class User extends BaseEntity {
   @Column({ type: 'timestamptz', nullable: true })
   bannedAt?: Date;
 
+  /**
+   * Снимок имени до самоудаления. Публичные поля затираются, а админ всё ещё
+   * видит, кто автор объявления.
+   */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  identityFirstName?: string;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  identityLastName?: string;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  identityUsername?: string;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  identityCompanyName?: string;
+
+  @Index('idx_users_deleted_at')
+  @Column({ type: 'timestamptz', nullable: true })
+  deletedAt?: Date | null;
+
   @Index('idx_users_is_verified')
   @Column({ default: false })
   isVerified: boolean;

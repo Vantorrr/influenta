@@ -157,7 +157,13 @@ export default function OfferDetailsPage() {
                   </Button>
                 )}
               </div>
-              {getStatusBadge(offer.status)}
+              {offer.moderationStatus === 'pending' ? (
+                <Badge variant="warning">На модерации</Badge>
+              ) : offer.moderationStatus === 'rejected' ? (
+                <Badge variant="danger">Отклонено модератором</Badge>
+              ) : (
+                getStatusBadge(offer.status)
+              )}
             </div>
 
             {/* Информация о другой стороне */}
@@ -222,8 +228,19 @@ export default function OfferDetailsPage() {
               </div>
             </div>
 
+            {offer.moderationStatus === 'pending' && !isForBlogger && (
+              <p className="text-sm text-amber-300 mb-4">
+                Предложение на модерации. Блогер его пока не видит.
+              </p>
+            )}
+            {offer.moderationStatus === 'rejected' && offer.moderationReason && (
+              <div className="bg-red-500/10 p-3 rounded-lg mb-4 text-sm text-red-400">
+                Причина: {offer.moderationReason}
+              </div>
+            )}
+
             {/* Действия */}
-            {offer.status === 'pending' && isForBlogger && (
+            {offer.status === 'pending' && offer.moderationStatus !== 'pending' && isForBlogger && (
               <div className="flex gap-3">
                 <Button
                   variant="primary"

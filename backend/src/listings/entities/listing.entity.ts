@@ -8,6 +8,8 @@ export enum ListingStatus {
   CLOSED = 'closed',
   PAUSED = 'paused',
   COMPLETED = 'completed',
+  /** Не показывается блогерам, пока админ не одобрит (стоп-слова). */
+  PENDING_MODERATION = 'pending_moderation',
 }
 
 export enum PostFormat {

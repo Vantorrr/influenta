@@ -274,6 +274,33 @@ export default function ListingDetailsPage() {
           Назад
         </button>
 
+        {(listing as any).onModeration || listing.status === 'pending_moderation' ? (
+          <div style={{
+            marginBottom: 16,
+            padding: '12px 14px',
+            borderRadius: 12,
+            background: 'rgba(245, 158, 11, 0.12)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            color: '#fcd34d',
+            fontSize: 14,
+          }}>
+            Объявление на модерации и пока не видно блогерам.
+          </div>
+        ) : null}
+        {(listing as any).moderationStatus === 'rejected' && (
+          <div style={{
+            marginBottom: 16,
+            padding: '12px 14px',
+            borderRadius: 12,
+            background: 'rgba(239, 68, 68, 0.12)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#fca5a5',
+            fontSize: 14,
+          }}>
+            Объявление отклонено{(listing as any).moderationReason ? `: ${(listing as any).moderationReason}` : '.'}
+          </div>
+        )}
+
         <div style={{
           ...cardStyle,
           ...(listing.useSafeDeal ? {

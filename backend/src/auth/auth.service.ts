@@ -4,6 +4,7 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -13,22 +14,40 @@ import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { TelegramService } from '../telegram/telegram.service';
 import { User, UserRole } from '../users/entities/user.entity';
+import { TelegramBan } from '../users/entities/telegram-ban.entity';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { TelegramAuthDto, TelegramUserPayload } from './dto/telegram-auth.dto';
+import { ensureUserModerationSchema } from '../users/ensure-moderation-schema';
+import {
+  applyAccountDeletion,
+  banBlockReason,
+  rememberTelegramBan,
+} from '../users/account-moderation';
 
 const PG_UNIQUE_VIOLATION = '23505';
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
 
   constructor(
     @InjectRepository(User)
     private readonly usersRepository: Repository<User>,
+    @InjectRepository(TelegramBan)
+    private readonly telegramBansRepository: Repository<TelegramBan>,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
     private readonly telegramService: TelegramService,
   ) {}
+
+  async onModuleInit() {
+    try {
+      await ensureUserModerationSchema((sql) => this.usersRepository.query(sql));
+      this.logger.log('✅ user moderation schema ensured');
+    } catch (e: any) {
+      this.logger.error(`Failed to ensure user moderation schema: ${e?.message}`);
+    }
+  }
 
   // -----------------------------------------------------------------------
   // Утилиты
@@ -174,6 +193,39 @@ export class AuthService {
     // Ищем существующего пользователя
     let user = await this.usersRepository.findOne({ where: { telegramId } });
 
+    // Бан по telegramId переживает самоудаление и повторный вход.
+    // Не обновляем имя и не создаём новую строку — иначе бан снимается сам.
+    const banRecord = await this.telegramBansRepository
+      .findOne({ where: { telegramId } })
+      .catch((e: any) => {
+        this.logger.error(`telegram ban lookup failed for ${telegramId}: ${e?.message}`);
+        return null;
+      });
+    const blockMessage = banBlockReason(user, banRecord);
+    if (blockMessage) {
+      if (user) {
+        user.isBanned = true;
+        user.isActive = false;
+        user.banReason = user.banReason || banRecord?.reason || 'Заблокирован администратором';
+        if (!user.bannedAt) user.bannedAt = new Date();
+        try {
+          await this.usersRepository.save(user);
+        } catch (e: any) {
+          this.logger.warn(`Failed to reassert ban for telegramId=${telegramId}: ${e?.message}`);
+        }
+        try {
+          await rememberTelegramBan(
+            this.telegramBansRepository,
+            user,
+            user.banReason || 'Заблокирован администратором',
+          );
+        } catch (e: any) {
+          this.logger.warn(`Failed to remember telegram ban for telegramId=${telegramId}: ${e?.message}`);
+        }
+      }
+      throw new UnauthorizedException(blockMessage);
+    }
+
     try {
       if (!user) {
         user = this.usersRepository.create({
@@ -199,6 +251,10 @@ export class AuthService {
             if (!user) {
               throw new InternalServerErrorException('Не удалось создать пользователя. Попробуйте ещё раз.');
             }
+            const racedBlock = banBlockReason(user, banRecord);
+            if (racedBlock) {
+              throw new UnauthorizedException(racedBlock);
+            }
           } else {
             this.logger.error(
               `User creation failed for telegramId=${telegramId}: ${saveError?.message}`,
@@ -210,16 +266,8 @@ export class AuthService {
           }
         }
       } else {
-        // Жёсткий бан — вход запрещён (нельзя «разбанить себя» логином)
-        if (user.isBanned) {
-          throw new UnauthorizedException(
-            user.banReason
-              ? `Аккаунт заблокирован: ${user.banReason}`
-              : 'Аккаунт заблокирован администратором. Обратитесь в поддержку.',
-          );
-        }
-
-        // Аккуратно обновляем поля у существующего пользователя
+        // Аккуратно обновляем поля у существующего пользователя.
+        // Сюда попадаем только если бана нет: забаненный путь выше не восстанавливает профиль.
         user.firstName = firstName;
         if (lastName !== undefined) user.lastName = lastName;
         if (username !== undefined) user.username = username;
@@ -230,9 +278,10 @@ export class AuthService {
         if (photoUrl) user.photoUrl = photoUrl;
         if (languageCode) user.languageCode = languageCode;
         user.lastLoginAt = new Date();
-        // Реактивируем только soft-delete, НЕ бан
+        // Реактивируем только soft-delete. Бан сюда не доходит.
         if (user.isActive === false && !user.isBanned) {
           user.isActive = true;
+          user.deletedAt = null;
         }
 
         try {
@@ -448,25 +497,34 @@ export class AuthService {
     const user = await this.usersRepository.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('Пользователь не найден');
 
-    user.firstName = 'Удалённый';
-    user.lastName = 'аккаунт';
-    user.username = undefined;
-    user.photoUrl = undefined;
-    user.email = undefined;
-    user.bio = undefined;
-    user.phone = undefined;
-    user.website = undefined;
-    user.telegramLink = undefined;
-    user.instagramLink = undefined;
-    user.companyName = undefined;
-    user.description = undefined;
-    user.telegramData = undefined;
-    user.verificationData = undefined;
-    user.isActive = false;
-    user.isVerified = false;
-    user.onboardingCompleted = false;
+    const wasBanned = !!user.isBanned;
+    const banReason = user.banReason;
+    const telegramId = user.telegramId;
+
+    applyAccountDeletion(user);
+
+    // Самоудаление не снимает бан и не освобождает telegramId под новый аккаунт.
+    user.telegramId = telegramId;
+    if (wasBanned) {
+      user.isBanned = true;
+      user.isActive = false;
+      user.banReason = banReason || user.banReason;
+    }
 
     await this.usersRepository.save(user);
+
+    if (user.isBanned) {
+      try {
+        await rememberTelegramBan(
+          this.telegramBansRepository,
+          user,
+          user.banReason || 'Заблокирован администратором',
+        );
+      } catch (e: any) {
+        this.logger.warn(`Failed to persist telegram ban on delete for ${userId}: ${e?.message}`);
+      }
+    }
+
     this.logger.log(`🗑️ Account anonymized: ${userId}`);
     return { success: true, message: 'Аккаунт удалён' };
   }
