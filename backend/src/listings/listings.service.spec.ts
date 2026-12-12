@@ -127,6 +127,31 @@ describe('ListingsService create guards', () => {
     ).rejects.toThrow(/Похожее объявление/);
   });
 
+  it('keeps an approved listing published when the same text is saved again', async () => {
+    const { service, listingsRepository } = setup();
+    const listing: any = {
+      id: 'l1',
+      title: 'Купить VPN',
+      description: 'доступ',
+      status: 'paused',
+      advertiserId: 'adv1',
+      additionalInfo: { moderationStatus: 'approved' },
+    };
+    listingsRepository.findOne = jest.fn(async () => listing);
+    const resumed = await service.updateStatus('l1', ListingStatus.ACTIVE, user as any);
+    expect(resumed.status).toBe(ListingStatus.ACTIVE);
+    expect(resumed.onModeration).toBe(false);
+
+    listing.status = 'paused';
+    const saved = await service.update(
+      'l1',
+      { title: 'Купить VPN', description: 'доступ', status: ListingStatus.ACTIVE } as any,
+      user as any,
+    );
+    expect(saved.status).toBe(ListingStatus.ACTIVE);
+    expect(saved.onModeration).toBe(false);
+  });
+
   it('does not publish a paused stop-word listing when status is set to active', async () => {
     const { service, listingsRepository } = setup();
     const listing: any = {

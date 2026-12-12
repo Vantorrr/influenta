@@ -276,11 +276,11 @@ export class ListingsService implements OnModuleInit {
 
       const text =
         `📢 <b>Новое объявление для блогеров</b>\n\n` +
-        `<b>${listing.title}</b>\n` +
+        `<b>${escapeTelegramHtml(listing.title)}</b>\n` +
         `💰 Бюджет: ${budgetStr}\n` +
         `🎬 Формат: ${formatLabel}` +
         safeDealLine +
-        (shortDescr ? `\n\n${shortDescr}` : '');
+        (shortDescr ? `\n\n${escapeTelegramHtml(shortDescr)}` : '');
 
       this.logger.log(`New listing ${listing.id}: notifying ${chatIds.length} bloggers`);
 
@@ -571,9 +571,14 @@ export class ListingsService implements OnModuleInit {
 
     const wasHeld = this.isModerationBlocked(listing);
     const previousStatus = String(listing.status);
-    const previousTitle = listing.title;
-    const textChanged =
-      updateListingDto.title !== undefined || updateListingDto.description !== undefined;
+    const previousTitle = listing.title || '';
+    const previousDescription = listing.description || '';
+    const titleChanged =
+      updateListingDto.title !== undefined && updateListingDto.title.trim() !== previousTitle.trim();
+    const descriptionChanged =
+      updateListingDto.description !== undefined &&
+      updateListingDto.description.trim() !== previousDescription.trim();
+    const textChanged = titleChanged || descriptionChanged;
     const patch = { ...updateListingDto } as UpdateListingDto;
     if (patch.status === undefined) delete patch.status;
     Object.assign(listing, patch);
@@ -583,16 +588,20 @@ export class ListingsService implements OnModuleInit {
         : ListingStatus.PENDING_MODERATION;
     }
 
-    if (updateListingDto.title !== undefined && updateListingDto.title.trim() !== previousTitle.trim()) {
+    if (titleChanged) {
       await this.assertListingAllowed(user.id, listing.title, {
         excludeListingId: listing.id,
         duplicatesOnly: true,
       });
     }
 
+    // Повторная отправка той же формы не считается правкой. Уже одобренный текст
+    // можно снова включить; новое совпадение со стоп-словом — снова на модерацию.
     const activating =
       previousStatus !== ListingStatus.ACTIVE && String(listing.status) === ListingStatus.ACTIVE;
-    const hits = textChanged || activating ? this.moderationHits(listing.title, listing.description) : [];
+    const alreadyApproved = listing.additionalInfo?.moderationStatus === 'approved';
+    const shouldScan = textChanged || (activating && !alreadyApproved);
+    const hits = shouldScan ? this.moderationHits(listing.title, listing.description) : [];
     if (hits.length) {
       return this.queueForModeration(listing, user, hits);
     }
@@ -743,7 +752,10 @@ export class ListingsService implements OnModuleInit {
       throw new ForbiddenException('Опубликовать это объявление может только модератор');
     }
 
-    if (String(status) === ListingStatus.ACTIVE) {
+    if (
+      String(status) === ListingStatus.ACTIVE &&
+      listing.additionalInfo?.moderationStatus !== 'approved'
+    ) {
       const hits = this.moderationHits(listing.title, listing.description);
       if (hits.length) {
         return this.queueForModeration(listing, user, hits);
