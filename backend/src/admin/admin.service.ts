@@ -552,12 +552,22 @@ export class AdminService {
     };
   }
 
+  private listingsWithAuthor() {
+    return this.listingsRepository
+      .createQueryBuilder('listing')
+      .leftJoinAndSelect('listing.advertiser', 'advertiser')
+      .leftJoinAndSelect('advertiser.user', 'user')
+      .addSelect([
+        'user.identityFirstName',
+        'user.identityLastName',
+        'user.identityUsername',
+        'user.identityCompanyName',
+      ]);
+  }
+
   // Admin: list all listings with basic info and counters
   async getListingsAdmin() {
-    const listings = await this.listingsRepository.find({
-      relations: ['advertiser', 'advertiser.user'],
-      order: { createdAt: 'DESC' },
-    });
+    const listings = await this.listingsWithAuthor().orderBy('listing.createdAt', 'DESC').getMany();
 
     return listings.map((l) => {
       const { advertiser, author } = this.listingAdvertiserPayload(l.advertiser);
@@ -580,10 +590,7 @@ export class AdminService {
 
   // Admin: listing details with responses
   async getListingDetailAdmin(id: string) {
-    const listing = await this.listingsRepository.findOne({
-      where: { id },
-      relations: ['advertiser', 'advertiser.user'],
-    });
+    const listing = await this.listingsWithAuthor().where('listing.id = :id', { id }).getOne();
     if (!listing) throw new NotFoundException('Listing not found');
 
     const responses = await this.responsesRepository.find({

@@ -18,6 +18,8 @@ import {
   listingSpamViolation,
 } from './listing-spam';
 import { findStopWords } from '@/moderation/stop-words';
+import { presentListingAuthor } from '@/users/account-moderation';
+import { escapeTelegramHtml } from '@/telegram/escape-html';
 
 const FORMAT_LABELS: Record<string, string> = {
   post: 'Пост',
@@ -529,7 +531,7 @@ export class ListingsService implements OnModuleInit {
       void this.notifyAdminsAboutModeration(listing, fresh, 'listing');
       void this.notifyAuthor(
         fresh,
-        `⏳ Объявление «${listing.title}» отправлено на модерацию и пока не видно блогерам. Мы напишем, когда его проверят.`,
+        `⏳ Объявление «${escapeTelegramHtml(listing.title)}» отправлено на модерацию и пока не видно блогерам. Мы напишем, когда его проверят.`,
       );
     }
 
@@ -584,7 +586,7 @@ export class ListingsService implements OnModuleInit {
       if (author) {
         void this.notifyAuthor(
           author,
-          `⏳ Объявление «${listing.title}» снято с публикации и отправлено на модерацию.`,
+          `⏳ Объявление «${escapeTelegramHtml(listing.title)}» снято с публикации и отправлено на модерацию.`,
         );
       }
       return this.formatListing(listing);
@@ -747,6 +749,12 @@ export class ListingsService implements OnModuleInit {
       .createQueryBuilder('listing')
       .leftJoinAndSelect('listing.advertiser', 'advertiser')
       .leftJoinAndSelect('advertiser.user', 'user')
+      .addSelect([
+        'user.identityFirstName',
+        'user.identityLastName',
+        'user.identityUsername',
+        'user.identityCompanyName',
+      ])
       .where(`listing.status::text = 'pending_moderation'`)
       .orWhere(`listing."additionalInfo"->>'moderationStatus' = 'pending'`)
       .orderBy('listing.createdAt', 'DESC')
@@ -755,6 +763,7 @@ export class ListingsService implements OnModuleInit {
 
     return listings.map((listing) => ({
       ...this.formatListing(listing),
+      author: presentListingAuthor(listing.advertiser),
       moderationHits: Array.isArray(listing.additionalInfo?.moderationHits)
         ? listing.additionalInfo.moderationHits
         : [],
@@ -785,7 +794,7 @@ export class ListingsService implements OnModuleInit {
     await this.listingsRepository.save(listing);
     void this.notifyBloggersAboutListing(listing, author);
     if (author) {
-      void this.notifyAuthor(author, `✅ Объявление «${listing.title}» опубликовано.`);
+      void this.notifyAuthor(author, `✅ Объявление «${escapeTelegramHtml(listing.title)}» опубликовано.`);
     }
     return this.formatListing(listing);
   }
@@ -815,7 +824,7 @@ export class ListingsService implements OnModuleInit {
     if (author) {
       void this.notifyAuthor(
         author,
-        `❌ Объявление «${listing.title}» отклонено.\nПричина: ${moderationReason}`,
+        `❌ Объявление «${escapeTelegramHtml(listing.title)}» отклонено.\nПричина: ${escapeTelegramHtml(moderationReason)}`,
       );
     }
     return this.formatListing(listing);
@@ -839,15 +848,15 @@ export class ListingsService implements OnModuleInit {
       const hits = Array.isArray(listing.additionalInfo?.moderationHits)
         ? listing.additionalInfo.moderationHits.join(', ')
         : '';
-      const name = `${author?.firstName || ''} ${author?.lastName || ''}`.trim();
-      const username = author?.username ? `@${author.username}` : '';
+      const name = escapeTelegramHtml(`${author?.firstName || ''} ${author?.lastName || ''}`.trim());
+      const username = author?.username ? `@${escapeTelegramHtml(author.username)}` : '';
       const text = [
         kind === 'offer' ? '🛡 <b>Предложение на модерации</b>' : '🛡 <b>Объявление на модерации</b>',
         '',
-        `<b>${listing.title}</b>`,
-        hits ? `Сработало: ${hits}` : '',
+        `<b>${escapeTelegramHtml(listing.title)}</b>`,
+        hits ? `Сработало: ${escapeTelegramHtml(hits)}` : '',
         `Автор: ${name} ${username}`.trim(),
-        author?.telegramId ? `Telegram ID: ${author.telegramId}` : '',
+        author?.telegramId ? `Telegram ID: ${escapeTelegramHtml(author.telegramId)}` : '',
       ]
         .filter(Boolean)
         .join('\n');

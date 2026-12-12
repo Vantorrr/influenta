@@ -18,6 +18,7 @@ import { BloggersService } from '@/bloggers/bloggers.service';
 import { AdvertisersService } from '@/advertisers/advertisers.service';
 import { ConfigService } from '@nestjs/config';
 import { findStopWords } from '@/moderation/stop-words';
+import { escapeTelegramHtml } from '@/telegram/escape-html';
 
 @Injectable()
 export class OffersService implements OnModuleInit {
@@ -109,7 +110,7 @@ export class OffersService implements OnModuleInit {
       await this.notifyAdminsAboutOffer(savedOffer, user, hits);
       await this.notifyUser(
         user,
-        `⏳ Предложение «${createOfferDto.projectTitle || 'без названия'}» отправлено на модерацию. Блогер увидит его после проверки.`,
+        `⏳ Предложение «${escapeTelegramHtml(createOfferDto.projectTitle || 'без названия')}» отправлено на модерацию. Блогер увидит его после проверки.`,
       );
       return savedOffer;
     }
@@ -125,10 +126,16 @@ export class OffersService implements OnModuleInit {
     }
     try {
       const isCollaboration = user.role === 'blogger';
-      const titleLine = savedOffer.projectTitle ? `\nПроект: ${savedOffer.projectTitle}` : '';
+      const who = escapeTelegramHtml(`${user.firstName || ''} ${user.lastName || ''}`.trim());
+      const company = user.companyName ? ` (${escapeTelegramHtml(user.companyName)})` : '';
+      const titleLine = savedOffer.projectTitle
+        ? `\nПроект: ${escapeTelegramHtml(savedOffer.projectTitle)}`
+        : '';
+      const body = escapeTelegramHtml(savedOffer.message || 'Без сообщения');
+      const budget = escapeTelegramHtml(savedOffer.proposedBudget);
       const message = isCollaboration
-        ? `🤝 <b>Новое предложение о коллаборации!</b>\n\nОт блогера: ${user.firstName} ${user.lastName || ''}\nБюджет: ${savedOffer.proposedBudget}₽${titleLine}\n\nСообщение:\n${savedOffer.message || 'Без сообщения'}`
-        : `🎯 <b>Новое предложение о сотрудничестве!</b>\n\nОт: ${user.firstName} ${user.lastName || ''} ${user.companyName ? `(${user.companyName})` : ''}\nБюджет: ${savedOffer.proposedBudget}₽${titleLine}\n\nСообщение:\n${savedOffer.message || 'Без сообщения'}`;
+        ? `🤝 <b>Новое предложение о коллаборации!</b>\n\nОт блогера: ${who}\nБюджет: ${budget}₽${titleLine}\n\nСообщение:\n${body}`
+        : `🎯 <b>Новое предложение о сотрудничестве!</b>\n\nОт: ${who}${company}\nБюджет: ${budget}₽${titleLine}\n\nСообщение:\n${body}`;
 
       await this.telegramService.sendMessageWithButton(
         bloggerUser.telegramId,
@@ -157,15 +164,15 @@ export class OffersService implements OnModuleInit {
     try {
       const adminIds = this.configService.get<number[]>('app.admins.telegramIds') || [];
       const frontendUrl = this.configService.get<string>('app.frontendUrl') || 'https://influentaa.vercel.app';
-      const name = `${author.firstName || ''} ${author.lastName || ''}`.trim();
-      const username = author.username ? `@${author.username}` : '';
+      const name = escapeTelegramHtml(`${author.firstName || ''} ${author.lastName || ''}`.trim());
+      const username = author.username ? `@${escapeTelegramHtml(author.username)}` : '';
       const text = [
         '🛡 <b>Предложение на модерации</b>',
         '',
-        `<b>${offer.projectTitle || 'Без названия'}</b>`,
-        hits.length ? `Сработало: ${hits.join(', ')}` : '',
+        `<b>${escapeTelegramHtml(offer.projectTitle || 'Без названия')}</b>`,
+        hits.length ? `Сработало: ${escapeTelegramHtml(hits.join(', '))}` : '',
         `Автор: ${name} ${username}`.trim(),
-        author.telegramId ? `Telegram ID: ${author.telegramId}` : '',
+        author.telegramId ? `Telegram ID: ${escapeTelegramHtml(author.telegramId)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -187,12 +194,21 @@ export class OffersService implements OnModuleInit {
   }
 
   async listPendingModeration() {
-    return this.offersRepository.find({
-      where: { moderationStatus: 'pending' },
-      relations: ['advertiser', 'advertiser.user', 'blogger'],
-      order: { createdAt: 'DESC' },
-      take: 100,
-    });
+    return this.offersRepository
+      .createQueryBuilder('offer')
+      .leftJoinAndSelect('offer.advertiser', 'advertiser')
+      .leftJoinAndSelect('advertiser.user', 'author')
+      .leftJoinAndSelect('offer.blogger', 'blogger')
+      .addSelect([
+        'author.identityFirstName',
+        'author.identityLastName',
+        'author.identityUsername',
+        'author.identityCompanyName',
+      ])
+      .where('offer.moderationStatus = :status', { status: 'pending' })
+      .orderBy('offer.createdAt', 'DESC')
+      .take(100)
+      .getMany();
   }
 
   async approveModeration(id: string) {
@@ -214,7 +230,7 @@ export class OffersService implements OnModuleInit {
       await this.notifyBloggerAboutOffer(offer, author, offer.blogger);
       await this.notifyUser(
         author,
-        `✅ Предложение «${offer.projectTitle || 'без названия'}» опубликовано, блогер его видит.`,
+        `✅ Предложение «${escapeTelegramHtml(offer.projectTitle || 'без названия')}» опубликовано, блогер его видит.`,
       );
     }
     return offer;
@@ -239,7 +255,7 @@ export class OffersService implements OnModuleInit {
     if (offer.advertiser?.user) {
       await this.notifyUser(
         offer.advertiser.user,
-        `❌ Предложение «${offer.projectTitle || 'без названия'}» отклонено.\nПричина: ${moderationReason}`,
+        `❌ Предложение «${escapeTelegramHtml(offer.projectTitle || 'без названия')}» отклонено.\nПричина: ${escapeTelegramHtml(moderationReason)}`,
       );
     }
     return offer;

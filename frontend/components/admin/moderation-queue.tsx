@@ -9,6 +9,22 @@ import { ListingAuthorInfo, resolveListingAuthor } from '@/components/admin/list
 
 const API = process.env.NEXT_PUBLIC_API_URL
 
+function offerAuthorLine(user: any) {
+  if (!user) return 'Автор: —'
+  const live = `${user.firstName || ''} ${user.lastName || ''}`.trim()
+  const snap = `${user.identityFirstName || ''} ${user.identityLastName || ''}`.trim()
+  const anonymized = live.toLowerCase().replace(/ё/g, 'е') === 'удаленный аккаунт'
+  const name = (anonymized && snap ? snap : live || snap) || '—'
+  const username = user.username || (anonymized ? user.identityUsername : '')
+  return [
+    `Автор: ${name}`,
+    username ? `@${String(username).replace(/^@/, '')}` : '',
+    user.telegramId ? `Telegram ID ${user.telegramId}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
 function authHeaders() {
   return {
     Authorization: `Bearer ${typeof window !== 'undefined' ? localStorage.getItem('influenta_token') : ''}`,
@@ -125,11 +141,7 @@ export function ModerationQueue() {
           <CardContent className="space-y-3 text-sm">
             <p className="whitespace-pre-wrap text-telegram-textSecondary">{offer.message || offer.projectDescription || '—'}</p>
             {offer.moderationHits && <div className="text-amber-300">Сработало: {offer.moderationHits}</div>}
-            <div className="text-telegram-textSecondary">
-              Автор: {offer.advertiser?.user?.firstName || '—'}{' '}
-              {offer.advertiser?.user?.username ? `@${offer.advertiser.user.username}` : ''}
-              {offer.advertiser?.user?.telegramId ? ` · Telegram ID ${offer.advertiser.user.telegramId}` : ''}
-            </div>
+            <div className="text-telegram-textSecondary">{offerAuthorLine(offer.advertiser?.user)}</div>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" disabled={busy !== null} onClick={() => act(`/admin/offers/${offer.id}/approve`)}>
                 Одобрить
