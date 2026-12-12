@@ -19,6 +19,27 @@ type AnyUser = {
   isBanned?: boolean
   banReason?: string
   createdAt?: string
+  deletedAt?: string | null
+  identityFirstName?: string | null
+  identityLastName?: string | null
+  identityUsername?: string | null
+}
+
+function isSelfDeleted(u: AnyUser) {
+  if (u.deletedAt) return true
+  const name = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase().replace(/ё/g, 'е')
+  return name === 'удаленный аккаунт'
+}
+
+function personName(u: AnyUser) {
+  const live = `${u.firstName || ''} ${u.lastName || ''}`.trim()
+  const snap = `${u.identityFirstName || ''} ${u.identityLastName || ''}`.trim()
+  if (isSelfDeleted(u) && snap) return snap
+  return live || snap || '—'
+}
+
+function personUsername(u: AnyUser) {
+  return u.username || (isSelfDeleted(u) ? u.identityUsername || '' : '')
 }
 
 const API = process.env.NEXT_PUBLIC_API_URL
@@ -36,7 +57,7 @@ export default function AdminUsersPage() {
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [role, setRole] = useState<'all' | 'blogger' | 'advertiser' | 'admin'>('all')
-  const [filterBanned, setFilterBanned] = useState<'all' | 'banned' | 'ok'>('all')
+  const [filterBanned, setFilterBanned] = useState<'all' | 'banned' | 'ok' | 'deleted'>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -62,6 +83,13 @@ export default function AdminUsersPage() {
     load()
   }, [load])
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const q = params.get('q')
+    if (q) setSearch(q)
+    if (params.get('deleted') === '1') setFilterBanned('deleted')
+  }, [])
+
   const filtered = useMemo(() => {
     const s = search.trim().toLowerCase()
     const sorted = [...users].sort((a, b) => {
@@ -73,8 +101,9 @@ export default function AdminUsersPage() {
       if (role !== 'all' && (u.role || '').toLowerCase() !== role) return false
       if (filterBanned === 'banned' && !u.isBanned) return false
       if (filterBanned === 'ok' && u.isBanned) return false
+      if (filterBanned === 'deleted' && !isSelfDeleted(u)) return false
       if (!s) return true
-      const hay = `${u.firstName || ''} ${u.lastName || ''} ${u.username || ''} ${u.telegramId || ''}`.toLowerCase()
+      const hay = `${u.firstName || ''} ${u.lastName || ''} ${u.identityFirstName || ''} ${u.identityLastName || ''} ${u.username || ''} ${u.identityUsername || ''} ${u.telegramId || ''}`.toLowerCase()
       return hay.includes(s)
     })
   }, [users, role, search, filterBanned])
@@ -137,7 +166,7 @@ export default function AdminUsersPage() {
       <div>
         <h1 className="text-3xl font-bold mb-2">Управление пользователями</h1>
         <p className="text-telegram-textSecondary">
-          Всего: {users.length} · Забанено: {users.filter((u) => u.isBanned).length}
+          Всего: {users.length} · Забанено: {users.filter((u) => u.isBanned).length} · Удалили аккаунт: {users.filter((u) => isSelfDeleted(u)).length}
         </p>
       </div>
 
@@ -166,6 +195,7 @@ export default function AdminUsersPage() {
             <option value="all">Все статусы</option>
             <option value="banned">Только бан</option>
             <option value="ok">Без бана</option>
+            <option value="deleted">Удалили аккаунт</option>
           </select>
           <Badge variant="default">Показано: {filtered.length}</Badge>
         </div>
@@ -188,9 +218,14 @@ export default function AdminUsersPage() {
                 {filtered.map((u, idx) => (
                   <tr key={u.id || idx} className="border-t border-gray-700/50">
                     <td className="px-4 py-3 whitespace-nowrap">
-                      {`${u.firstName || ''} ${u.lastName || ''}`.trim() || '—'}
+                      <div>{personName(u)}</div>
+                      {isSelfDeleted(u) && (
+                        <div className="text-xs text-amber-300/90">
+                          удалил аккаунт{u.deletedAt ? ` ${new Date(u.deletedAt).toLocaleString('ru-RU')}` : ''}
+                        </div>
+                      )}
                     </td>
-                    <td className="px-4 py-3">{u.username ? `@${u.username}` : '—'}</td>
+                    <td className="px-4 py-3">{personUsername(u) ? `@${personUsername(u)}` : '—'}</td>
                     <td className="px-4 py-3">
                       <Badge variant="default">{u.role || '—'}</Badge>
                     </td>

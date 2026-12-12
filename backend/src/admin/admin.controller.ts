@@ -3,6 +3,7 @@ import { AdminService } from './admin.service';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
 import { AdminGuard } from '@/common/guards/admin.guard';
 import { ListingsService } from '../listings/listings.service';
+import { OffersService } from '../offers/offers.service';
 import { TBankService } from '../safe-deals/tbank.service';
 
 import { UpdateBloggerAdminDto } from './dto/update-blogger-admin.dto';
@@ -12,6 +13,7 @@ export class AdminController {
   constructor(
     private readonly adminService: AdminService,
     private readonly listingsService: ListingsService,
+    private readonly offersService: OffersService,
     private readonly tbank: TBankService,
   ) {}
 
@@ -118,6 +120,13 @@ export class AdminController {
     return this.adminService.unbanUser(id);
   }
 
+  /** Закрыть активные объявления автора, не снимая и не ставя бан. */
+  @Post('users/:id/close-listings')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async closeAuthorListings(@Param('id') id: string) {
+    return this.adminService.closeAuthorListings(id);
+  }
+
   // Синхронизация счётчиков (пересчёт responsesCount для всех объявлений)
   @Post('sync-counters')
   @UseGuards(JwtAuthGuard, AdminGuard)
@@ -140,6 +149,40 @@ export class AdminController {
   }
 
   // Админ: список объявлений
+  @Get('moderation/pending')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async pendingModeration() {
+    const [listings, offers] = await Promise.all([
+      this.listingsService.listPendingModeration(),
+      this.offersService.listPendingModeration(),
+    ]);
+    return { listings, offers };
+  }
+
+  @Post('listings/:id/approve')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async approveListing(@Param('id') id: string) {
+    return this.listingsService.approveModeration(id);
+  }
+
+  @Post('listings/:id/reject')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async rejectListing(@Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.listingsService.rejectModeration(id, body?.reason);
+  }
+
+  @Post('offers/:id/approve')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async approveOffer(@Param('id') id: string) {
+    return this.offersService.approveModeration(id);
+  }
+
+  @Post('offers/:id/reject')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async rejectOffer(@Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.offersService.rejectModeration(id, body?.reason);
+  }
+
   @Get('listings')
   @UseGuards(JwtAuthGuard, AdminGuard)
   async getListingsAdmin() {

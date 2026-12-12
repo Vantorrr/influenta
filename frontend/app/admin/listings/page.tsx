@@ -7,7 +7,8 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Trash2 } from 'lucide-react'
-import { formatDateTime, formatPrice, getPostFormatLabel } from '@/lib/utils'
+import { formatDateTime, formatPrice, getPostFormatLabel, getStatusLabel } from '@/lib/utils'
+import { ListingAuthorActions, ListingAuthorInfo, ListingModerationActions, resolveListingAuthor } from '@/components/admin/listing-author'
 
 type AdminListing = {
   id: string
@@ -23,8 +24,12 @@ type AdminListing = {
     id: string
     userId?: string
     companyName?: string
-    user?: { id: string; telegramId?: string; username?: string } | undefined
+    user?: { id: string; telegramId?: string; username?: string; firstName?: string; lastName?: string; isBanned?: boolean; banReason?: string | null; role?: string; deletedAt?: string | null; identityFirstName?: string | null; identityLastName?: string | null; identityUsername?: string | null } | undefined
   } | undefined
+  author?: any
+  moderationStatus?: string | null
+  moderationHits?: string[]
+  moderationReason?: string | null
 }
 
 export default function AdminListingsPage() {
@@ -33,6 +38,7 @@ export default function AdminListingsPage() {
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [showClosed, setShowClosed] = useState(false)
+  const [onlyModeration, setOnlyModeration] = useState(false)
 
   const handleDelete = async (listingId: string, title: string) => {
     const reason = prompt(`Причина удаления объявления "${title}":`) || 'Модерация администратора'
@@ -88,7 +94,9 @@ export default function AdminListingsPage() {
     let result = items
     
     // Фильтр по статусу (скрываем закрытые по умолчанию)
-    if (!showClosed) {
+    if (onlyModeration) {
+      result = result.filter(l => l.status === 'pending_moderation' || l.moderationStatus === 'pending')
+    } else if (!showClosed) {
       result = result.filter(l => l.status !== 'closed')
     }
     
@@ -96,13 +104,14 @@ export default function AdminListingsPage() {
     const s = search.trim().toLowerCase()
     if (s) {
       result = result.filter(l => {
-        const hay = `${l.title || ''} ${l.description || ''} ${l.advertiser?.companyName || ''} ${l.advertiser?.user?.username || ''}`.toLowerCase()
+        const author = resolveListingAuthor(l)
+        const hay = `${l.title || ''} ${l.description || ''} ${l.advertiser?.companyName || ''} ${author?.name || ''} ${author?.username || ''} ${author?.telegramId || ''}`.toLowerCase()
         return hay.includes(s)
       })
     }
     
     return result
-  }, [items, search, showClosed])
+  }, [items, search, showClosed, onlyModeration])
 
   if (loading) return <div className="text-telegram-textSecondary">Загрузка объявлений…</div>
   if (error) return (
@@ -115,6 +124,15 @@ export default function AdminListingsPage() {
         <h1 className="text-3xl font-bold">Объявления</h1>
         <Badge variant="default">Активных: {filtered.length}</Badge>
         {showClosed && <Badge variant="default">Всего: {items.length}</Badge>}
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={onlyModeration}
+            onChange={(e) => setOnlyModeration(e.target.checked)}
+            className="w-4 h-4 rounded"
+          />
+          <span className="text-sm">На модерации</span>
+        </label>
         <label className="flex items-center gap-2 cursor-pointer">
           <input
             type="checkbox"
@@ -149,19 +167,56 @@ export default function AdminListingsPage() {
               {filtered.map((l) => (
                 <tr key={l.id} className="border-t border-gray-700/50">
                   <td className="px-4 py-3 whitespace-nowrap max-w-[280px] truncate">{l.title}</td>
-                  <td className="px-4 py-3 whitespace-nowrap max-w-[220px] truncate">{l.advertiser?.companyName || l.advertiser?.user?.username || '—'}</td>
+                  <td className="px-4 py-3 align-top"><ListingAuthorInfo author={resolveListingAuthor(l)} /></td>
                   <td className="px-4 py-3">{getPostFormatLabel(l.format || '')}</td>
                   <td className="px-4 py-3">{typeof l.budget === 'number' ? formatPrice(l.budget) : '—'}</td>
                   <td className="px-4 py-3">{l.viewsCount ?? 0}</td>
                   <td className="px-4 py-3">{l.responsesCount ?? 0}</td>
                   <td className="px-4 py-3">
-                    <Badge variant="default">{l.status || '—'}</Badge>
+                    <Badge variant={l.status === 'pending_moderation' || l.moderationStatus === 'pending' ? 'warning' : 'default'}>
+                      {getStatusLabel(l.status || '')}
+                    </Badge>
+                    {!!l.moderationHits?.length && (
+                      <div className="text-xs text-amber-300 mt-1">{l.moderationHits.join(', ')}</div>
+                    )}
                   </td>
                   <td className="px-4 py-3">{formatDateTime(l.createdAt as any)}</td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-2">
+                  <td className="px-4 py-3 align-top">
+                    <div className="flex flex-col items-start gap-2">
                       <Link href={`/admin/listings/${l.id}`} className="text-telegram-primary hover:underline">Открыть</Link>
-                      {l.status !== 'closed' && (
+                      <ListingModerationActions
+                        listingId={l.id}
+                        pending={l.status === 'pending_moderation' || l.moderationStatus === 'pending'}
+                        onDone={(action) => {
+                          setItems(prev => prev.map(item => item.id === l.id
+                            ? action === 'approve'
+                              ? { ...item, status: 'active', moderationStatus: 'approved' }
+                              : { ...item, status: 'closed', moderationStatus: 'rejected' }
+                            : item))
+                        }}
+                      />
+                      <ListingAuthorActions
+                        author={resolveListingAuthor(l)}
+                        onDone={(result) => {
+                          setItems(prev => prev.map(item => {
+                            const author = resolveListingAuthor(item)
+                            if (author?.userId !== result.userId) return item
+                            if (result.type === 'ban') {
+                              const open = item.status === 'active' || item.status === 'paused'
+                              return {
+                                ...item,
+                                status: open ? 'closed' : item.status,
+                                author: { ...author, isBanned: true },
+                              }
+                            }
+                            if (result.type === 'close' && (item.status === 'active' || item.status === 'paused')) {
+                              return { ...item, status: 'closed' }
+                            }
+                            return item
+                          }))
+                        }}
+                      />
+                      {l.status !== 'closed' && l.status !== 'pending_moderation' && (
                         <Button
                           size="sm"
                           variant="danger"

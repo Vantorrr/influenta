@@ -47,8 +47,8 @@ export class ListingsController {
   }
 
   @Get(':id')
-  async findOne(@Param('id') id: string) {
-    return this.listingsService.findOne(id);
+  async findOne(@Param('id') id: string, @CurrentUser() user: User) {
+    return this.listingsService.findOne(id, user);
   }
 
   @Post()

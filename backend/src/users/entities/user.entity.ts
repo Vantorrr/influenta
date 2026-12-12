@@ -116,6 +116,31 @@ export class User extends BaseEntity {
   @Column({ type: 'timestamptz', nullable: true })
   bannedAt?: Date;
 
+  /**
+   * Снимок имени до самоудаления. Не выбирается обычными find/relations,
+   * чтобы контрагент в оффере или чате не увидел личность после «Удалённый аккаунт».
+   * Админские запросы добавляют эти колонки явно.
+   */
+  @Exclude()
+  @Column({ type: 'varchar', length: 255, nullable: true, select: false })
+  identityFirstName?: string;
+
+  @Exclude()
+  @Column({ type: 'varchar', length: 255, nullable: true, select: false })
+  identityLastName?: string;
+
+  @Exclude()
+  @Column({ type: 'varchar', length: 255, nullable: true, select: false })
+  identityUsername?: string;
+
+  @Exclude()
+  @Column({ type: 'varchar', length: 255, nullable: true, select: false })
+  identityCompanyName?: string;
+
+  @Index('idx_users_deleted_at')
+  @Column({ type: 'timestamptz', nullable: true })
+  deletedAt?: Date | null;
+
   @Index('idx_users_is_verified')
   @Column({ default: false })
   isVerified: boolean;

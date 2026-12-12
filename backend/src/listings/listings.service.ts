@@ -1,15 +1,25 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
 import { Listing } from './entities/listing.entity';
 import { Advertiser } from '@/advertisers/entities/advertiser.entity';
 import { User, UserRole } from '@/users/entities/user.entity';
+import { TelegramBan } from '@/users/entities/telegram-ban.entity';
 import { ListingSearchDto } from './dto/listing-search.dto';
 import { CreateListingDto } from './dto/create-listing.dto';
 import { UpdateListingDto } from './dto/update-listing.dto';
 import { PaginationDto } from '@/common/dto/pagination.dto';
 import { ListingStatus } from '@/types';
 import { TelegramService } from '@/telegram/telegram.service';
+import {
+  DEFAULT_DAILY_LISTING_LIMIT,
+  DEFAULT_DUPLICATE_WINDOW_HOURS,
+  listingSpamViolation,
+} from './listing-spam';
+import { findStopWords } from '@/moderation/stop-words';
+import { presentListingAuthor } from '@/users/account-moderation';
+import { escapeTelegramHtml } from '@/telegram/escape-html';
 
 const FORMAT_LABELS: Record<string, string> = {
   post: 'Пост',
@@ -31,6 +41,9 @@ export class ListingsService implements OnModuleInit {
     @InjectRepository(User)
     private usersRepository: Repository<User>,
     private readonly telegramService: TelegramService,
+    private readonly configService: ConfigService,
+    @InjectRepository(TelegramBan)
+    private readonly telegramBansRepository: Repository<TelegramBan>,
   ) {}
 
   /**
@@ -50,6 +63,36 @@ export class ListingsService implements OnModuleInit {
     } catch (e: any) {
       this.logger.error(`Failed to ensure listings schema: ${e?.message}`);
     }
+
+    try {
+      await this.ensurePendingModerationStatus();
+    } catch (e: any) {
+      this.logger.error(`Failed to ensure pending_moderation status: ${e?.message}`);
+    }
+  }
+
+  /**
+   * Новое значение enum listings.status. В проде synchronize выключен,
+   * поэтому метка добавляется на старте процесса, отдельным запросом.
+   */
+  private async ensurePendingModerationStatus() {
+    const rows = await this.listingsRepository.query(`
+      SELECT t.typname AS enum_name
+      FROM pg_type t
+      JOIN pg_attribute a ON a.atttypid = t.oid
+      JOIN pg_class c ON c.oid = a.attrelid
+      WHERE c.relname = 'listings' AND a.attname = 'status' AND t.typtype = 'e'
+      LIMIT 1
+    `);
+    const enumName = rows?.[0]?.enum_name;
+    if (!enumName || !/^[a-z0-9_]+$/.test(String(enumName))) {
+      this.logger.warn('listings status enum not found, skip pending_moderation');
+      return;
+    }
+    await this.listingsRepository.query(
+      `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS 'pending_moderation'`,
+    );
+    this.logger.log(`✅ ${enumName} includes pending_moderation`);
   }
 
   private sleep(ms: number) {
@@ -61,8 +104,120 @@ export class ListingsService implements OnModuleInit {
    * иначе шлёт всем активным блогерам. Работает в фоне (fire-and-forget),
    * с троттлингом, чтобы не упереться в лимиты Telegram.
    */
-  private async notifyBloggersAboutListing(listing: Listing) {
+  private listingPolicy() {
+    const rawLimit = Number(this.configService.get('app.listings.dailyLimit'));
+    const rawWindow = Number(this.configService.get('app.listings.duplicateWindowHours'));
+    return {
+      dailyLimit: Number.isFinite(rawLimit) ? rawLimit : DEFAULT_DAILY_LISTING_LIMIT,
+      duplicateWindowHours: Number.isFinite(rawWindow) ? rawWindow : DEFAULT_DUPLICATE_WINDOW_HOURS,
+    };
+  }
+
+  /**
+   * Отсекает повтор того же заголовка и слишком частые публикации одного автора.
+   * duplicatesOnly — для переименования: суточный лимит не применяется, своё объявление не считается дублем.
+   */
+  private async assertListingAllowed(
+    userId: string,
+    title: string,
+    options?: { excludeListingId?: string; duplicatesOnly?: boolean },
+  ) {
+    const { dailyLimit, duplicateWindowHours } = this.listingPolicy();
+    const cap = options?.duplicatesOnly ? 0 : dailyLimit;
+    if (cap <= 0 && duplicateWindowHours <= 0) return;
+
+    const windowHours = Math.max(
+      duplicateWindowHours > 0 ? duplicateWindowHours : 0,
+      cap > 0 ? 24 : 0,
+    );
+    if (windowHours <= 0) return;
+
+    const since = new Date(Date.now() - windowHours * 60 * 60 * 1000);
+    const recent = (
+      await this.listingsRepository
+        .createQueryBuilder('listing')
+        .innerJoin('listing.advertiser', 'advertiser')
+        .where('advertiser.userId = :userId', { userId })
+        .andWhere('listing.createdAt >= :since', { since })
+        .orderBy('listing.createdAt', 'DESC')
+        .getMany()
+    ).filter((row) => !options?.excludeListingId || row.id !== options.excludeListingId);
+
+    const violation = listingSpamViolation({
+      title,
+      recent,
+      dailyLimit: cap,
+      duplicateWindowHours,
+    });
+    if (violation) {
+      throw new BadRequestException(violation.message);
+    }
+  }
+
+  private async authorBlocked(listing: Listing, authorHint?: User): Promise<boolean> {
+    let author = authorHint;
     try {
+      const advertiser = await this.advertisersRepository.findOne({
+        where: { id: listing.advertiserId },
+        relations: ['user'],
+      });
+      if (advertiser?.user) author = advertiser.user;
+    } catch (e: any) {
+      this.logger.error(`author lookup failed for listing ${listing?.id}: ${e?.message}`);
+      return true;
+    }
+
+    if (!author || author.isBanned) return true;
+
+    try {
+      if (!author.telegramId) return false;
+      const ban = await this.telegramBansRepository.findOne({
+        where: { telegramId: String(author.telegramId) },
+      });
+      return !!ban;
+    } catch (e: any) {
+      this.logger.error(`telegram ban lookup failed for listing ${listing?.id}: ${e?.message}`);
+      return true;
+    }
+  }
+
+  private moderationOptions() {
+    const enabled = this.configService.get('app.moderation.enabled');
+    const extra = this.configService.get<string[]>('app.moderation.extraStopWords') || [];
+    return {
+      enabled: enabled !== false && enabled !== 'false',
+      extra: Array.isArray(extra) ? extra : [],
+    };
+  }
+
+  private moderationHits(title?: string, description?: string): string[] {
+    const { enabled, extra } = this.moderationOptions();
+    if (!enabled) return [];
+    return findStopWords(`${title || ''}\n${description || ''}`, extra).map((hit) => hit.label);
+  }
+
+  private isPendingModeration(listing: Listing): boolean {
+    return (
+      String(listing.status) === ListingStatus.PENDING_MODERATION ||
+      listing.additionalInfo?.moderationStatus === 'pending'
+    );
+  }
+
+  private isModerationBlocked(listing: Listing): boolean {
+    return this.isPendingModeration(listing) || listing.additionalInfo?.moderationStatus === 'rejected';
+  }
+
+  private async notifyBloggersAboutListing(listing: Listing, authorHint?: User) {
+    try {
+      if (String(listing.status) !== ListingStatus.ACTIVE) {
+        this.logger.warn(`Skip blogger notify for listing ${listing?.id}: status ${listing?.status}`);
+        return;
+      }
+      if (await this.authorBlocked(listing, authorHint)) {
+        this.logger.warn(`Skip blogger notify for listing ${listing?.id}: author missing or banned`);
+        return;
+      }
+
       const targetCategories: string[] = Array.isArray(listing.targetCategories)
         ? (listing.targetCategories as unknown as string[]).filter(Boolean)
         : [];
@@ -121,11 +276,11 @@ export class ListingsService implements OnModuleInit {
 
       const text =
         `📢 <b>Новое объявление для блогеров</b>\n\n` +
-        `<b>${listing.title}</b>\n` +
+        `<b>${escapeTelegramHtml(listing.title)}</b>\n` +
         `💰 Бюджет: ${budgetStr}\n` +
         `🎬 Формат: ${formatLabel}` +
         safeDealLine +
-        (shortDescr ? `\n\n${shortDescr}` : '');
+        (shortDescr ? `\n\n${escapeTelegramHtml(shortDescr)}` : '');
 
       this.logger.log(`New listing ${listing.id}: notifying ${chatIds.length} bloggers`);
 
@@ -227,6 +382,13 @@ export class ListingsService implements OnModuleInit {
       query.andWhere(`(${orConds.join(' OR ')})`, params);
     }
 
+    // На модерации и отклонённые модератором в общую выдачу не попадают.
+    // Сравнение статуса через text, чтобы запрос не падал до появления значения enum.
+    query.andWhere(`listing.status::text <> 'pending_moderation'`);
+    query.andWhere(
+      `COALESCE(listing."additionalInfo"->>'moderationStatus', '') NOT IN ('pending', 'rejected')`,
+    );
+
     // Закреплённые сверху, затем по дате. Safe deal НЕ влияет на порядок.
     const [data, total] = await query
       .orderBy('listing.isPinned', 'DESC')
@@ -246,7 +408,7 @@ export class ListingsService implements OnModuleInit {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, viewer?: User) {
     const listing = await this.listingsRepository.findOne({
       where: { id },
       relations: ['advertiser', 'advertiser.user'],
@@ -256,10 +418,29 @@ export class ListingsService implements OnModuleInit {
       throw new NotFoundException('Listing not found');
     }
 
-    // Увеличиваем счетчик просмотров
-    await this.listingsRepository.increment({ id }, 'viewsCount', 1);
+    if (this.isHiddenFromPublic(listing) && !this.canSeeHiddenListing(listing, viewer)) {
+      throw new NotFoundException('Listing not found');
+    }
+
+    if (!this.isHiddenFromPublic(listing)) {
+      await this.listingsRepository.increment({ id }, 'viewsCount', 1);
+    }
 
     return this.formatListing(listing);
+  }
+
+  private isHiddenFromPublic(listing: Listing): boolean {
+    return this.isPendingModeration(listing) || listing.additionalInfo?.moderationStatus === 'rejected';
+  }
+
+  private canSeeHiddenListing(listing: Listing, viewer?: User): boolean {
+    if (!viewer) return false;
+    if (viewer.role === 'admin') return true;
+    const adminIds = this.configService.get<number[]>('app.admins.telegramIds') || [];
+    const tg = parseInt(String(viewer.telegramId || ''), 10);
+    if (Number.isFinite(tg) && adminIds.includes(tg)) return true;
+    const ownerId = (listing.advertiser as any)?.userId || (listing.advertiser as any)?.user?.id;
+    return !!ownerId && ownerId === viewer.id;
   }
 
   async getMyListings(user: User, paginationDto: PaginationDto) {
@@ -282,22 +463,46 @@ export class ListingsService implements OnModuleInit {
   }
 
   async create(createListingDto: CreateListingDto, user: User) {
-    if ((user as any).isBanned) {
+    const fresh = await this.usersRepository.findOne({ where: { id: user.id } });
+    if (!fresh) {
+      throw new ForbiddenException('Пользователь не найден');
+    }
+    if (fresh.isBanned) {
       throw new ForbiddenException('Аккаунт заблокирован — создание объявлений недоступно');
     }
-    if (user.role !== 'advertiser') {
+    if (fresh.telegramId) {
+      try {
+        const ban = await this.telegramBansRepository.findOne({
+          where: { telegramId: String(fresh.telegramId) },
+        });
+        if (ban) {
+          throw new ForbiddenException(
+            ban.reason
+              ? `Аккаунт заблокирован: ${ban.reason}`
+              : 'Аккаунт заблокирован — создание объявлений недоступно',
+          );
+        }
+      } catch (e: any) {
+        if (e instanceof ForbiddenException) throw e;
+        this.logger.error(`telegram ban lookup failed on create: ${e?.message}`);
+      }
+    }
+    if (fresh.role !== 'advertiser') {
       throw new ForbiddenException('Only advertisers can create listings');
     }
 
+    // Проверки до сохранения и до рассылки блогерам.
+    await this.assertListingAllowed(fresh.id, createListingDto?.title || '');
+
     // Ensure Advertiser entity exists for this user
-    let advertiser = await this.advertisersRepository.findOne({ where: { userId: user.id } });
+    let advertiser = await this.advertisersRepository.findOne({ where: { userId: fresh.id } });
     if (!advertiser) {
       advertiser = this.advertisersRepository.create({
-        user: user as any,
-        userId: user.id,
-        companyName: user.companyName || `${user.firstName} ${user.lastName || ''}`.trim(),
-        website: (user as any).website || null,
-        isVerified: user.isVerified,
+        user: fresh as any,
+        userId: fresh.id,
+        companyName: fresh.companyName || `${fresh.firstName} ${fresh.lastName || ''}`.trim(),
+        website: (fresh as any).website || null,
+        isVerified: fresh.isVerified,
       });
       advertiser = await this.advertisersRepository.save(advertiser);
     }
@@ -310,9 +515,18 @@ export class ListingsService implements OnModuleInit {
     Object.assign(listing, listingFields);
     listing.advertiserId = advertiser.id;
     listing.advertiser = advertiser as any;
-    listing.status = ListingStatus.ACTIVE;
+    const hits = this.moderationHits(listingFields.title, listingFields.description);
+    listing.status = hits.length ? ListingStatus.PENDING_MODERATION : ListingStatus.ACTIVE;
     listing.viewsCount = 0;
     listing.responsesCount = 0;
+    if (hits.length) {
+      listing.additionalInfo = {
+        ...(listing.additionalInfo || {}),
+        moderationStatus: 'pending',
+        moderationHits: hits,
+        moderationAt: new Date().toISOString(),
+      };
+    }
     // Безопасная сделка НЕ включает закреп — закреп только по отдельному запросу
     listing.isPinned = false;
     listing.pinRequested = !!requestPin;
@@ -320,8 +534,16 @@ export class ListingsService implements OnModuleInit {
 
     await this.listingsRepository.save(listing);
 
-    // Фоново уведомляем блогеров о новом объявлении (не блокируем ответ)
-    void this.notifyBloggersAboutListing(listing);
+    // Рассылка блогерам только у опубликованного объявления, после антиспама и стоп-слов.
+    if (String(listing.status) === ListingStatus.ACTIVE) {
+      void this.notifyBloggersAboutListing(listing, fresh);
+    } else {
+      void this.notifyAdminsAboutModeration(listing, fresh, 'listing');
+      void this.notifyAuthor(
+        fresh,
+        `⏳ Объявление «${escapeTelegramHtml(listing.title)}» отправлено на модерацию и пока не видно блогерам. Мы напишем, когда его проверят.`,
+      );
+    }
 
     return this.formatListing(listing);
   }
@@ -347,7 +569,52 @@ export class ListingsService implements OnModuleInit {
       throw new ForbiddenException('You can only update your own listings');
     }
 
-    Object.assign(listing, updateListingDto);
+    const wasHeld = this.isModerationBlocked(listing);
+    const previousStatus = String(listing.status);
+    const previousTitle = listing.title || '';
+    const previousDescription = listing.description || '';
+    const titleChanged =
+      updateListingDto.title !== undefined && updateListingDto.title.trim() !== previousTitle.trim();
+    const descriptionChanged =
+      updateListingDto.description !== undefined &&
+      updateListingDto.description.trim() !== previousDescription.trim();
+    const textChanged = titleChanged || descriptionChanged;
+    const patch = { ...updateListingDto } as UpdateListingDto;
+    if (patch.status === undefined) delete patch.status;
+    Object.assign(listing, patch);
+    if (wasHeld && String(listing.status) === ListingStatus.ACTIVE) {
+      listing.status = wasHeld && listing.additionalInfo?.moderationStatus === 'rejected'
+        ? ListingStatus.CLOSED
+        : ListingStatus.PENDING_MODERATION;
+    }
+
+    if (titleChanged) {
+      await this.assertListingAllowed(user.id, listing.title, {
+        excludeListingId: listing.id,
+        duplicatesOnly: true,
+      });
+    }
+
+    // Повторная отправка той же формы не считается правкой. Уже одобренный текст
+    // можно снова включить; новое совпадение со стоп-словом — снова на модерацию.
+    const activating =
+      previousStatus !== ListingStatus.ACTIVE && String(listing.status) === ListingStatus.ACTIVE;
+    const alreadyApproved = listing.additionalInfo?.moderationStatus === 'approved';
+    const shouldScan = textChanged || (activating && !alreadyApproved);
+    const hits = shouldScan ? this.moderationHits(listing.title, listing.description) : [];
+    if (hits.length) {
+      return this.queueForModeration(listing, user, hits);
+    }
+
+    if (this.isPendingModeration(listing)) {
+      listing.status = ListingStatus.PENDING_MODERATION;
+      listing.additionalInfo = {
+        ...(listing.additionalInfo || {}),
+        moderationStatus: 'pending',
+        ...(hits.length ? { moderationHits: hits } : {}),
+      };
+    }
+
     await this.listingsRepository.save(listing);
 
     return this.formatListing(listing);
@@ -481,10 +748,180 @@ export class ListingsService implements OnModuleInit {
       throw new ForbiddenException('You can only update your own listings');
     }
 
+    if (String(status) === ListingStatus.ACTIVE && this.isModerationBlocked(listing)) {
+      throw new ForbiddenException('Опубликовать это объявление может только модератор');
+    }
+
+    if (
+      String(status) === ListingStatus.ACTIVE &&
+      listing.additionalInfo?.moderationStatus !== 'approved'
+    ) {
+      const hits = this.moderationHits(listing.title, listing.description);
+      if (hits.length) {
+        return this.queueForModeration(listing, user, hits);
+      }
+    }
+
     listing.status = status;
     await this.listingsRepository.save(listing);
 
     return this.formatListing(listing);
+  }
+
+  async listPendingModeration() {
+    const listings = await this.listingsRepository
+      .createQueryBuilder('listing')
+      .leftJoinAndSelect('listing.advertiser', 'advertiser')
+      .leftJoinAndSelect('advertiser.user', 'user')
+      .addSelect([
+        'user.identityFirstName',
+        'user.identityLastName',
+        'user.identityUsername',
+        'user.identityCompanyName',
+      ])
+      .where(`listing.status::text = 'pending_moderation'`)
+      .orWhere(`listing."additionalInfo"->>'moderationStatus' = 'pending'`)
+      .orderBy('listing.createdAt', 'DESC')
+      .take(100)
+      .getMany();
+
+    return listings.map((listing) => ({
+      ...this.formatListing(listing),
+      author: presentListingAuthor(listing.advertiser),
+      moderationHits: Array.isArray(listing.additionalInfo?.moderationHits)
+        ? listing.additionalInfo.moderationHits
+        : [],
+    }));
+  }
+
+  async approveModeration(id: string) {
+    const listing = await this.listingsRepository.findOne({
+      where: { id },
+      relations: ['advertiser', 'advertiser.user'],
+    });
+    if (!listing) throw new NotFoundException('Listing not found');
+    if (!this.isPendingModeration(listing)) {
+      throw new BadRequestException('Объявление не ожидает модерации');
+    }
+
+    const author = (listing.advertiser as any)?.user as User | undefined;
+    if (author?.isBanned) {
+      throw new ForbiddenException('Автор заблокирован — публиковать объявление нельзя');
+    }
+
+    listing.status = ListingStatus.ACTIVE;
+    listing.additionalInfo = {
+      ...(listing.additionalInfo || {}),
+      moderationStatus: 'approved',
+      moderatedAt: new Date().toISOString(),
+    };
+    await this.listingsRepository.save(listing);
+    void this.notifyBloggersAboutListing(listing, author);
+    if (author) {
+      void this.notifyAuthor(author, `✅ Объявление «${escapeTelegramHtml(listing.title)}» опубликовано.`);
+    }
+    return this.formatListing(listing);
+  }
+
+  async rejectModeration(id: string, reason?: string) {
+    const listing = await this.listingsRepository.findOne({
+      where: { id },
+      relations: ['advertiser', 'advertiser.user'],
+    });
+    if (!listing) throw new NotFoundException('Listing not found');
+    if (!this.isPendingModeration(listing) && listing.additionalInfo?.moderationStatus !== 'pending') {
+      throw new BadRequestException('Объявление не ожидает модерации');
+    }
+
+    const moderationReason = (reason || 'Нарушение правил размещения').trim().slice(0, 1000);
+    listing.status = ListingStatus.CLOSED;
+    listing.additionalInfo = {
+      ...(listing.additionalInfo || {}),
+      moderationStatus: 'rejected',
+      moderationReason,
+      closedReason: moderationReason,
+      closedAt: new Date().toISOString(),
+      moderatedAt: new Date().toISOString(),
+    };
+    await this.listingsRepository.save(listing);
+    const author = (listing.advertiser as any)?.user as User | undefined;
+    if (author) {
+      void this.notifyAuthor(
+        author,
+        `❌ Объявление «${escapeTelegramHtml(listing.title)}» отклонено.\nПричина: ${escapeTelegramHtml(moderationReason)}`,
+      );
+    }
+    return this.formatListing(listing);
+  }
+
+  private async queueForModeration(listing: Listing, user: User, hits: string[]) {
+    const alreadyPending = this.isPendingModeration(listing);
+    listing.status = ListingStatus.PENDING_MODERATION;
+    listing.additionalInfo = {
+      ...(listing.additionalInfo || {}),
+      moderationStatus: 'pending',
+      moderationHits: hits,
+      moderationAt: new Date().toISOString(),
+    };
+    await this.listingsRepository.save(listing);
+    if (!alreadyPending) {
+      const author = await this.usersRepository.findOne({ where: { id: user.id } });
+      void this.notifyAdminsAboutModeration(listing, author || user, 'listing');
+      if (author) {
+        void this.notifyAuthor(
+          author,
+          `⏳ Объявление «${escapeTelegramHtml(listing.title)}» отправлено на модерацию и пока не видно блогерам.`,
+        );
+      }
+    }
+    return this.formatListing(listing);
+  }
+
+  private async notifyAuthor(user: User, text: string) {
+    try {
+      const tg = parseInt(String(user.telegramId || ''), 10);
+      if (!Number.isFinite(tg)) return;
+      await this.telegramService.sendMessage(tg, text);
+    } catch (e: any) {
+      this.logger.warn(`author notify failed: ${e?.message}`);
+    }
+  }
+
+  private async notifyAdminsAboutModeration(listing: Listing, author: User | null | undefined, kind: 'listing' | 'offer') {
+    try {
+      const adminIds = this.configService.get<number[]>('app.admins.telegramIds') || [];
+      if (!adminIds.length) return;
+      const frontendUrl = this.configService.get<string>('app.frontendUrl') || 'https://influentaa.vercel.app';
+      const hits = Array.isArray(listing.additionalInfo?.moderationHits)
+        ? listing.additionalInfo.moderationHits.join(', ')
+        : '';
+      const name = escapeTelegramHtml(`${author?.firstName || ''} ${author?.lastName || ''}`.trim());
+      const username = author?.username ? `@${escapeTelegramHtml(author.username)}` : '';
+      const text = [
+        kind === 'offer' ? '🛡 <b>Предложение на модерации</b>' : '🛡 <b>Объявление на модерации</b>',
+        '',
+        `<b>${escapeTelegramHtml(listing.title)}</b>`,
+        hits ? `Сработало: ${escapeTelegramHtml(hits)}` : '',
+        `Автор: ${name} ${username}`.trim(),
+        author?.telegramId ? `Telegram ID: ${escapeTelegramHtml(author.telegramId)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const keyboard = {
+        inline_keyboard: [
+          [{ text: 'Открыть модерацию', web_app: { url: `${frontendUrl}/admin/moderation` } }],
+        ],
+      };
+      for (const adminId of adminIds) {
+        try {
+          await this.telegramService.sendMessage(adminId, text, keyboard);
+        } catch {
+          /* один админ не должен срывать остальных */
+        }
+      }
+    } catch (e: any) {
+      this.logger.warn(`admin moderation notify failed: ${e?.message}`);
+    }
   }
 
   private formatListing(listing: Listing) {
@@ -531,6 +968,14 @@ export class ListingsService implements OnModuleInit {
       pinRequested: !!listing.pinRequested,
       pinnedUntil: listing.pinnedUntil || null,
       createdAt: listing.createdAt,
+      onModeration:
+        String(listing.status) === ListingStatus.PENDING_MODERATION ||
+        listing.additionalInfo?.moderationStatus === 'pending',
+      moderationStatus:
+        String(listing.status) === ListingStatus.PENDING_MODERATION
+          ? 'pending'
+          : listing.additionalInfo?.moderationStatus || null,
+      moderationReason: listing.additionalInfo?.moderationReason || null,
     };
   }
 }

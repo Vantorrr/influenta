@@ -1,7 +1,13 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User } from '../users/entities/user.entity';
+import { TelegramBan } from '../users/entities/telegram-ban.entity';
+import {
+  forgetTelegramBan,
+  presentListingAuthor,
+  rememberTelegramBan,
+} from '../users/account-moderation';
 import { Blogger } from '../bloggers/entities/blogger.entity';
 import { Advertiser } from '../advertisers/entities/advertiser.entity';
 import { Listing, ListingStatus } from '../listings/entities/listing.entity';
@@ -12,12 +18,15 @@ import { UpdateBloggerAdminDto } from './dto/update-blogger-admin.dto';
 
 @Injectable()
 export class AdminService {
+  private readonly logger = new Logger(AdminService.name);
+
   constructor(
     @InjectRepository(User) private readonly usersRepository: Repository<User>,
     @InjectRepository(Blogger) private readonly bloggersRepository: Repository<Blogger>,
     @InjectRepository(Advertiser) private readonly advertisersRepository: Repository<Advertiser>,
     @InjectRepository(Listing) private readonly listingsRepository: Repository<Listing>,
     @InjectRepository(ListingResponse) private readonly responsesRepository: Repository<ListingResponse>,
+    @InjectRepository(TelegramBan) private readonly telegramBansRepository: Repository<TelegramBan>,
     private readonly configService: ConfigService,
     private readonly telegramService: TelegramService,
   ) {}
@@ -233,28 +242,16 @@ export class AdminService {
     user.bannedAt = new Date();
     await this.usersRepository.save(user);
 
-    // Закрываем все активные/paused объявления рекламодателя
-    const advertiser = await this.advertisersRepository.findOne({ where: { userId: id } });
-    let closedListings = 0;
-    if (advertiser) {
-      const open = await this.listingsRepository.find({
-        where: [
-          { advertiserId: advertiser.id, status: ListingStatus.ACTIVE },
-          { advertiserId: advertiser.id, status: ListingStatus.PAUSED },
-        ],
-      });
-      for (const listing of open) {
-        listing.status = ListingStatus.CLOSED;
-        listing.additionalInfo = {
-          ...(listing.additionalInfo || {}),
-          closedReason: 'user_banned',
-          closedAt: new Date().toISOString(),
-          banReason,
-        };
-        await this.listingsRepository.save(listing);
-        closedListings += 1;
-      }
+    try {
+      await rememberTelegramBan(this.telegramBansRepository, user, banReason);
+    } catch (e: any) {
+      this.logger.error(`rememberTelegramBan failed for ${id}: ${e?.message}`);
     }
+
+    const closedListings = await this.closeOpenListings(id, {
+      closedReason: 'user_banned',
+      banReason,
+    });
 
     try {
       if (user.telegramId) {
@@ -278,6 +275,8 @@ export class AdminService {
   async unbanUser(id: string) {
     const user = await this.usersRepository.findOne({ where: { id } });
     if (!user) throw new NotFoundException('User not found');
+    // Сначала снимаем бан по telegramId, иначе следующий вход снова заблокирует аккаунт.
+    await forgetTelegramBan(this.telegramBansRepository, user.telegramId);
     user.isBanned = false;
     user.isActive = true;
     user.banReason = undefined;
@@ -301,6 +300,41 @@ export class AdminService {
     if (!user) throw new NotFoundException('User not found');
     await this.usersRepository.update(id, { isActive: false });
     return { success: true };
+  }
+
+  /** Закрыть активные и приостановленные объявления автора, не баня аккаунт. */
+  async closeAuthorListings(userId: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User not found');
+    const closedListings = await this.closeOpenListings(userId, {
+      closedReason: 'admin_close_all',
+    });
+    return { success: true, closedListings };
+  }
+
+  private async closeOpenListings(userId: string, extra: Record<string, any>): Promise<number> {
+    const advertisers = await this.advertisersRepository.find({ where: { userId } });
+    if (!advertisers.length) return 0;
+    let closed = 0;
+    for (const advertiser of advertisers) {
+      const open = await this.listingsRepository.find({
+        where: [
+          { advertiserId: advertiser.id, status: ListingStatus.ACTIVE },
+          { advertiserId: advertiser.id, status: ListingStatus.PAUSED },
+        ],
+      });
+      for (const listing of open) {
+        listing.status = ListingStatus.CLOSED;
+        listing.additionalInfo = {
+          ...(listing.additionalInfo || {}),
+          ...extra,
+          closedAt: new Date().toISOString(),
+        };
+        await this.listingsRepository.save(listing);
+        closed += 1;
+      }
+    }
+    return closed;
   }
 
   async deleteListing(id: string, reason: string) {
@@ -474,50 +508,89 @@ export class AdminService {
     }));
   }
 
+  private moderationPayload(listing: Listing) {
+    const info = listing.additionalInfo || {};
+    const pending =
+      String(listing.status) === 'pending_moderation' || info.moderationStatus === 'pending';
+    return {
+      moderationStatus: pending ? 'pending' : info.moderationStatus || null,
+      moderationHits: Array.isArray(info.moderationHits) ? info.moderationHits : [],
+      moderationReason: info.moderationReason || null,
+    };
+  }
+
+  private listingAdvertiserPayload(advertiser: any) {
+    if (!advertiser) return { advertiser: undefined, author: null };
+    const user = advertiser.user;
+    return {
+      advertiser: {
+        id: advertiser.id,
+        userId: advertiser.userId,
+        companyName:
+          advertiser.companyName ||
+          `${user?.firstName || ''} ${user?.lastName || ''}`.trim(),
+        user: user
+          ? {
+              id: user.id,
+              telegramId: user.telegramId,
+              username: user.username,
+              firstName: user.firstName,
+              lastName: user.lastName,
+              isBanned: !!user.isBanned,
+              banReason: user.banReason || null,
+              isActive: user.isActive !== false,
+              deletedAt: user.deletedAt || null,
+              identityFirstName: user.identityFirstName || null,
+              identityLastName: user.identityLastName || null,
+              identityUsername: user.identityUsername || null,
+              identityCompanyName: user.identityCompanyName || null,
+              role: user.role,
+            }
+          : undefined,
+      },
+      author: presentListingAuthor(advertiser),
+    };
+  }
+
+  private listingsWithAuthor() {
+    return this.listingsRepository
+      .createQueryBuilder('listing')
+      .leftJoinAndSelect('listing.advertiser', 'advertiser')
+      .leftJoinAndSelect('advertiser.user', 'user')
+      .addSelect([
+        'user.identityFirstName',
+        'user.identityLastName',
+        'user.identityUsername',
+        'user.identityCompanyName',
+      ]);
+  }
+
   // Admin: list all listings with basic info and counters
   async getListingsAdmin() {
-    const listings = await this.listingsRepository.find({
-      relations: ['advertiser', 'advertiser.user'],
-      order: { createdAt: 'DESC' },
-    });
+    const listings = await this.listingsWithAuthor().orderBy('listing.createdAt', 'DESC').getMany();
 
-    return listings.map((l) => ({
-      id: l.id,
-      title: l.title,
-      description: l.description,
-      format: l.format,
-      budget: Number(l.budget ?? 0),
-      status: l.status,
-      createdAt: l.createdAt,
-      viewsCount: l.viewsCount ?? 0,
-      responsesCount: l.responsesCount ?? 0,
-      advertiser: l.advertiser
-        ? {
-            id: l.advertiser.id,
-            userId: (l.advertiser as any).userId,
-            companyName:
-              (l.advertiser as any).companyName ||
-              `${(l.advertiser as any).user?.firstName || ''} ${
-                (l.advertiser as any).user?.lastName || ''
-              }`.trim(),
-            user: (l.advertiser as any).user
-              ? {
-                  id: (l.advertiser as any).user.id,
-                  telegramId: (l.advertiser as any).user.telegramId,
-                  username: (l.advertiser as any).user.username,
-                }
-              : undefined,
-          }
-        : undefined,
-    }));
+    return listings.map((l) => {
+      const { advertiser, author } = this.listingAdvertiserPayload(l.advertiser);
+      return {
+        id: l.id,
+        title: l.title,
+        description: l.description,
+        format: l.format,
+        budget: Number(l.budget ?? 0),
+        status: l.status,
+        createdAt: l.createdAt,
+        viewsCount: l.viewsCount ?? 0,
+        responsesCount: l.responsesCount ?? 0,
+        advertiser,
+        author,
+        ...this.moderationPayload(l),
+      };
+    });
   }
 
   // Admin: listing details with responses
   async getListingDetailAdmin(id: string) {
-    const listing = await this.listingsRepository.findOne({
-      where: { id },
-      relations: ['advertiser', 'advertiser.user'],
-    });
+    const listing = await this.listingsWithAuthor().where('listing.id = :id', { id }).getOne();
     if (!listing) throw new NotFoundException('Listing not found');
 
     const responses = await this.responsesRepository.find({
@@ -537,24 +610,8 @@ export class AdminService {
       requirements: listing.requirements || {},
       viewsCount: listing.viewsCount ?? 0,
       responsesCount: listing.responsesCount ?? responses.length,
-      advertiser: listing.advertiser
-        ? {
-            id: listing.advertiser.id,
-            userId: (listing.advertiser as any).userId,
-            companyName:
-              (listing.advertiser as any).companyName ||
-              `${(listing.advertiser as any).user?.firstName || ''} ${
-                (listing.advertiser as any).user?.lastName || ''
-              }`.trim(),
-            user: (listing.advertiser as any).user
-              ? {
-                  id: (listing.advertiser as any).user.id,
-                  telegramId: (listing.advertiser as any).user.telegramId,
-                  username: (listing.advertiser as any).user.username,
-                }
-              : undefined,
-          }
-        : undefined,
+      ...this.listingAdvertiserPayload(listing.advertiser),
+      ...this.moderationPayload(listing),
       responses: responses.map((r) => ({
         id: r.id,
         message: r.message,

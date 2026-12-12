@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User, UserRole } from '@/users/entities/user.entity';
+import { ensureUserModerationSchema } from '@/users/ensure-moderation-schema';
 import { Blogger } from './entities/blogger.entity';
 import { SocialPlatform } from '@/social-platforms/entities/social-platform.entity';
 import { BloggerSearchDto } from './dto/blogger-search.dto';
@@ -23,12 +24,9 @@ export class BloggersService implements OnModuleInit {
         ALTER TABLE bloggers ADD COLUMN IF NOT EXISTS "adminNotes" text;
         ALTER TABLE bloggers ADD COLUMN IF NOT EXISTS "isFeatured" boolean DEFAULT false;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS country varchar(16);
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS "isBanned" boolean NOT NULL DEFAULT false;
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS "banReason" text;
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS "bannedAt" timestamptz;
         CREATE INDEX IF NOT EXISTS idx_users_country ON users (country);
-        CREATE INDEX IF NOT EXISTS idx_users_is_banned ON users ("isBanned");
       `);
+      await ensureUserModerationSchema((sql) => this.usersRepository.query(sql));
       console.log('✅ Bloggers schema fixed');
     } catch (e) {
       console.error('❌ Failed to fix bloggers schema', e);
@@ -281,6 +279,11 @@ export class BloggersService implements OnModuleInit {
         'isBanned',
         'banReason',
         'bannedAt',
+        'identityFirstName',
+        'identityLastName',
+        'identityUsername',
+        'identityCompanyName',
+        'deletedAt',
         'isVerified',
         'bio',
         'subscribersCount',

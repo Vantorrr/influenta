@@ -5,12 +5,14 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User } from '@/users/entities/user.entity';
+import { TelegramBan } from '@/users/entities/telegram-ban.entity';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(
     private configService: ConfigService,
     @InjectRepository(User) private readonly usersRepository: Repository<User>,
+    @InjectRepository(TelegramBan) private readonly telegramBansRepository: Repository<TelegramBan>,
   ) {
     const secret = configService.get<string>('app.jwt.secret') ?? 'dev_change_me_secret';
     super({
@@ -25,11 +27,24 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!user) {
       throw new UnauthorizedException('Пользователь не найден');
     }
-    if (user.isBanned) {
+    let telegramBanReason: string | undefined;
+    let telegramBanned = false;
+    try {
+      if (user.telegramId) {
+        const ban = await this.telegramBansRepository.findOne({
+          where: { telegramId: String(user.telegramId) },
+        });
+        telegramBanned = !!ban;
+        telegramBanReason = ban?.reason;
+      }
+    } catch {
+      // Таблица банов ещё не создана — остаётся флаг isBanned на пользователе.
+      telegramBanned = false;
+    }
+    if (user.isBanned || telegramBanned) {
+      const reason = user.banReason || telegramBanReason;
       throw new UnauthorizedException(
-        user.banReason
-          ? `Аккаунт заблокирован: ${user.banReason}`
-          : 'Аккаунт заблокирован администратором',
+        reason ? `Аккаунт заблокирован: ${reason}` : 'Аккаунт заблокирован администратором',
       );
     }
 

@@ -7,12 +7,13 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { User } from '../users/entities/user.entity';
+import { TelegramBan } from '../users/entities/telegram-ban.entity';
 import { TelegramModule } from '../telegram/telegram.module';
 
 @Module({
   imports: [
     PassportModule,
-    TypeOrmModule.forFeature([User]),
+    TypeOrmModule.forFeature([User, TelegramBan]),
     TelegramModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
